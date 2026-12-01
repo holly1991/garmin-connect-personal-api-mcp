@@ -1,22 +1,17 @@
 // End-to-end OAuth flow in workerd with local KV: discovery, client registration, the
-// passphrase sign-in page, token exchange, MCP access, lockout and passphrase rotation.
+// consent page, GitHub sign-in (against a fake GitHub), token exchange, MCP access and
+// sign-out by rotating the GitHub client secret.
 
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import worker from '../../src/index';
-import { LOCKOUT } from '../../src/auth/lockout';
+import { GITHUB_AUTHORIZE_URL, GITHUB_TOKEN_URL, GITHUB_USER_URL } from '../../src/auth/github';
 
 const ORIGIN = 'http://localhost';
 const REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback';
-const PASSPHRASE = 'correct horse battery staple test';
-
-let ipCounter = 0;
-/** A fresh client IP per test, so lockout counters don't leak between tests. */
-function newIp(): string {
-  ipCounter += 1;
-  return `198.51.100.${ipCounter}`;
-}
+const OWNER_ID = 1001;
+const STRANGER_ID = 2002;
 
 async function call(
   path: string,
@@ -24,7 +19,7 @@ async function call(
   envOverrides: Partial<Env> = {},
 ): Promise<Response> {
   const ctx = createExecutionContext();
-  const request = new Request(`${ORIGIN}${path}`, init);
+  const request = new Request(`${ORIGIN}${path}`, { redirect: 'manual', ...init });
   const response = await worker.fetch(
     request as Parameters<typeof worker.fetch>[0],
     { ...env, ...envOverrides },
@@ -41,11 +36,93 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/, '');
 }
 
+async function s256(verifier: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64url(new Uint8Array(digest));
+}
+
 async function pkce() {
   const verifier = base64url(crypto.getRandomValues(new Uint8Array(32)));
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
-  return { verifier, challenge: base64url(new Uint8Array(digest)) };
+  return { verifier, challenge: await s256(verifier) };
 }
+
+// --- Fake GitHub ----------------------------------------------------------------------
+
+interface IssuedCode {
+  userId: number;
+  challenge: string;
+  redirectUri: string;
+}
+
+const github = {
+  codes: new Map<string, IssuedCode>(),
+  tokens: new Map<string, number>(),
+  counter: 0,
+  /** What GitHub's /user endpoint returns per user ID. */
+  logins: new Map([
+    [OWNER_ID, 'owner-login'],
+    [STRANGER_ID, 'stranger-login'],
+  ]),
+  /** Simulates the user approving on GitHub: returns a code for `userId`. */
+  issueCode(authorizeUrl: URL, userId: number): string {
+    this.counter += 1;
+    const code = `code-${this.counter}`;
+    this.codes.set(code, {
+      userId,
+      challenge: authorizeUrl.searchParams.get('code_challenge') ?? '',
+      redirectUri: authorizeUrl.searchParams.get('redirect_uri') ?? '',
+    });
+    return code;
+  },
+};
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+async function fakeGitHub(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  const request = new Request(input, init);
+  if (request.url === GITHUB_TOKEN_URL && request.method === 'POST') {
+    const data = await request.formData();
+    const field = (name: string) => {
+      const value = data.get(name);
+      return typeof value === 'string' ? value : '';
+    };
+    const issued = github.codes.get(field('code'));
+    github.codes.delete(field('code'));
+    const valid =
+      issued &&
+      field('client_id') === env.GITHUB_CLIENT_ID &&
+      field('client_secret') === env.GITHUB_CLIENT_SECRET &&
+      field('redirect_uri') === issued.redirectUri &&
+      (await s256(field('code_verifier'))) === issued.challenge;
+    // GitHub answers 200 with an error body for a bad code.
+    if (!valid) return json({ error: 'bad_verification_code' });
+    const token = `gho_fake_${github.counter}`;
+    github.tokens.set(token, issued.userId);
+    return json({ access_token: token, token_type: 'bearer', scope: '' });
+  }
+  if (request.url === GITHUB_USER_URL) {
+    const token = request.headers.get('authorization')?.replace(/^Bearer /, '') ?? '';
+    const userId = github.tokens.get(token);
+    if (userId === undefined) return json({ message: 'Bad credentials' }, 401);
+    return json({ id: userId, login: github.logins.get(userId) });
+  }
+  throw new Error(`Unexpected fetch in test: ${request.method} ${request.url}`);
+}
+
+beforeEach(() => {
+  vi.spyOn(globalThis, 'fetch').mockImplementation(fakeGitHub);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+// --- Flow helpers ---------------------------------------------------------------------
 
 async function registerClient(name = 'Claude') {
   const response = await call('/oauth/register', {
@@ -64,12 +141,19 @@ async function registerClient(name = 'Claude') {
   return body.client_id;
 }
 
-/** Cookies from Set-Cookie headers, as a Cookie request header value. */
-function cookiesFrom(response: Response): string {
-  return response.headers
-    .getSetCookie()
-    .map((cookie) => cookie.split(';')[0])
-    .join('; ');
+/** Cookies from Set-Cookie headers, merged into an existing Cookie header value. */
+function withCookies(response: Response, existing = ''): string {
+  const jar = new Map(
+    existing
+      .split('; ')
+      .filter(Boolean)
+      .map((pair) => [pair.split('=')[0], pair] as const),
+  );
+  for (const cookie of response.headers.getSetCookie()) {
+    const pair = cookie.split(';')[0] ?? '';
+    jar.set(pair.split('=')[0], pair);
+  }
+  return [...jar.values()].join('; ');
 }
 
 function handleFrom(html: string): string {
@@ -78,7 +162,7 @@ function handleFrom(html: string): string {
   return match[1];
 }
 
-interface LoginStart {
+interface Consent {
   query: string;
   verifier: string;
   page: Response;
@@ -87,7 +171,7 @@ interface LoginStart {
   handle: string;
 }
 
-async function startLogin(clientId: string): Promise<LoginStart> {
+async function startConsent(clientId: string, envOverrides: Partial<Env> = {}): Promise<Consent> {
   const { verifier, challenge } = await pkce();
   const query = new URLSearchParams({
     response_type: 'code',
@@ -98,36 +182,55 @@ async function startLogin(clientId: string): Promise<LoginStart> {
     state: 'state-123',
     resource: `${ORIGIN}/mcp`,
   }).toString();
-  const page = await call(`/authorize?${query}`);
+  const page = await call(`/authorize?${query}`, {}, envOverrides);
   const html = await page.text();
-  return { query, verifier, page, html, cookie: cookiesFrom(page), handle: handleFrom(html) };
+  return { query, verifier, page, html, cookie: withCookies(page), handle: handleFrom(html) };
 }
 
-async function submit(
-  login: Pick<LoginStart, 'query' | 'cookie' | 'handle'>,
-  fields: { passphrase?: string; decision?: string },
-  ip: string,
+function submitConsent(
+  consent: Pick<Consent, 'query' | 'cookie' | 'handle'>,
+  decision = 'approve',
   envOverrides: Partial<Env> = {},
 ) {
-  const body = new URLSearchParams({
-    handle: login.handle,
-    passphrase: fields.passphrase ?? '',
-    decision: fields.decision ?? 'approve',
-  });
   return call(
-    `/authorize?${login.query}`,
+    `/authorize?${consent.query}`,
     {
       method: 'POST',
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded',
-        cookie: login.cookie,
-        'CF-Connecting-IP': ip,
-      },
-      body,
-      redirect: 'manual',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', cookie: consent.cookie },
+      body: new URLSearchParams({ handle: consent.handle, decision }),
     },
     envOverrides,
   );
+}
+
+interface AtGitHub {
+  consent: Consent;
+  githubUrl: URL;
+  cookie: string;
+}
+
+/** Consent approved: the browser is on its way to GitHub. */
+async function toGitHub(clientId: string, envOverrides: Partial<Env> = {}): Promise<AtGitHub> {
+  const consent = await startConsent(clientId, envOverrides);
+  const approved = await submitConsent(consent, 'approve', envOverrides);
+  expect(approved.status).toBe(302);
+  const githubUrl = new URL(approved.headers.get('Location') ?? '');
+  return { consent, githubUrl, cookie: withCookies(approved, consent.cookie) };
+}
+
+function callback(params: Record<string, string>, cookie: string, envOverrides = {}) {
+  return call(
+    `/callback?${new URLSearchParams(params).toString()}`,
+    { headers: { cookie } },
+    envOverrides,
+  );
+}
+
+/** GitHub sends the browser back to /callback, signed in as `userId`. */
+function returnFromGitHub(at: AtGitHub, userId = OWNER_ID, envOverrides: Partial<Env> = {}) {
+  const code = github.issueCode(at.githubUrl, userId);
+  const state = at.githubUrl.searchParams.get('state') ?? '';
+  return callback({ code, state }, at.cookie, envOverrides);
 }
 
 async function token(params: Record<string, string>, envOverrides: Partial<Env> = {}) {
@@ -150,16 +253,18 @@ interface Tokens {
 
 async function signIn(): Promise<{ clientId: string; tokens: Tokens }> {
   const clientId = await registerClient();
-  const login = await startLogin(clientId);
-  const approved = await submit(login, { passphrase: PASSPHRASE }, newIp());
-  expect(approved.status).toBe(302);
-  const location = new URL(approved.headers.get('Location') ?? '');
+  const at = await toGitHub(clientId);
+  const done = await returnFromGitHub(at);
+  expect(done.status).toBe(302);
+  const location = new URL(done.headers.get('Location') ?? '');
+  expect(location.origin + location.pathname).toBe(REDIRECT_URI);
+  expect(location.searchParams.get('state')).toBe('state-123');
   const response = await token({
     grant_type: 'authorization_code',
     code: location.searchParams.get('code') ?? '',
     redirect_uri: REDIRECT_URI,
     client_id: clientId,
-    code_verifier: login.verifier,
+    code_verifier: at.consent.verifier,
     resource: `${ORIGIN}/mcp`,
   });
   expect(response.status).toBe(200);
@@ -184,10 +289,13 @@ function listTools(accessToken?: string, envOverrides: Partial<Env> = {}) {
   );
 }
 
+// --- Tests ----------------------------------------------------------------------------
+
 describe('test environment', () => {
   it('uses test secrets, never .dev.vars', () => {
     expect(env.GARMIN_API_KEY).toBe('test-api-key-not-real');
-    expect(env.OWNER_PASSPHRASE).toBe(PASSPHRASE);
+    expect(env.GITHUB_CLIENT_SECRET).toBe('test-github-client-secret');
+    expect(env.ALLOWED_GITHUB_USER_ID).toBe(String(OWNER_ID));
   });
 });
 
@@ -218,42 +326,47 @@ describe('discovery', () => {
   });
 });
 
-describe('sign-in page', () => {
+describe('consent page', () => {
   it('shows the client and redirect host, escaped, with strict headers', async () => {
     const clientId = await registerClient('<script>alert(1)</script>');
-    const { page, html } = await startLogin(clientId);
+    const { page, html } = await startConsent(clientId);
 
     expect(page.status).toBe(200);
     expect(html).toContain('&#60;script&#62;');
     expect(html).not.toContain('<script>');
     expect(html).toContain('claude.ai');
+    expect(html).toContain('sign in with GitHub');
+    expect(html).not.toContain('type="password"');
     expect(page.headers.get('Content-Security-Policy')).toContain("default-src 'none'");
     expect(page.headers.get('Content-Security-Policy')).toContain("frame-ancestors 'none'");
     expect(page.headers.get('Cache-Control')).toBe('no-store');
     expect(page.headers.get('X-Frame-Options')).toBe('DENY');
   });
 
-  it('rejects a wrong passphrase with a generic message and a fresh form', async () => {
-    const login = await startLogin(await registerClient());
-    const response = await submit(login, { passphrase: 'wrong passphrase value' }, newIp());
-    const html = await response.text();
+  it('sends the browser to GitHub with state, PKCE and no scopes', async () => {
+    const { githubUrl } = await toGitHub(await registerClient());
 
-    expect(response.status).toBe(401);
-    expect(html).toContain('Wrong passphrase.');
-    expect(html).not.toContain('wrong passphrase value');
-    expect(handleFrom(html)).not.toBe(login.handle);
+    expect(githubUrl.origin + githubUrl.pathname).toBe(GITHUB_AUTHORIZE_URL);
+    expect(githubUrl.searchParams.get('client_id')).toBe(env.GITHUB_CLIENT_ID);
+    expect(githubUrl.searchParams.get('redirect_uri')).toBe(`${ORIGIN}/callback`);
+    expect(githubUrl.searchParams.get('state')).toBeTruthy();
+    expect(githubUrl.searchParams.get('state')).not.toBe('state-123');
+    expect(githubUrl.searchParams.get('code_challenge_method')).toBe('S256');
+    expect(githubUrl.searchParams.get('code_challenge')).toMatch(/^[\w-]{43}$/);
+    expect(githubUrl.searchParams.get('scope')).toBe('');
+    expect(githubUrl.searchParams.get('allow_signup')).toBe('false');
   });
 
   it('refuses a form without the browser cookie (CSRF)', async () => {
-    const login = await startLogin(await registerClient());
-    const response = await submit({ ...login, cookie: '' }, { passphrase: PASSPHRASE }, newIp());
+    const consent = await startConsent(await registerClient());
+    const response = await submitConsent({ ...consent, cookie: '' });
     expect(response.status).toBe(400);
     expect(response.headers.get('Location')).toBeNull();
   });
 
   it('redirects back with access_denied when the owner denies', async () => {
-    const login = await startLogin(await registerClient());
-    const response = await submit(login, { decision: 'deny' }, newIp());
+    const consent = await startConsent(await registerClient());
+    const response = await submitConsent(consent, 'deny');
     expect(response.status).toBe(302);
     const location = new URL(response.headers.get('Location') ?? '');
     expect(location.origin + location.pathname).toBe(REDIRECT_URI);
@@ -261,28 +374,66 @@ describe('sign-in page', () => {
     expect(location.searchParams.get('state')).toBe('state-123');
   });
 
-  it(`locks sign-in for an IP after ${LOCKOUT.perIpFailures} wrong passphrases`, async () => {
-    const ip = newIp();
+  it('is unavailable until the GitHub secrets are set', async () => {
     const clientId = await registerClient();
-    for (let i = 0; i < LOCKOUT.perIpFailures; i++) {
-      const login = await startLogin(clientId);
-      expect((await submit(login, { passphrase: `wrong ${i}` }, ip)).status).toBe(401);
+    for (const missing of [
+      { GITHUB_CLIENT_ID: '' },
+      { GITHUB_CLIENT_SECRET: '' },
+      { ALLOWED_GITHUB_USER_ID: '' },
+      { ALLOWED_GITHUB_USER_ID: 'owner-login' },
+    ]) {
+      const response = await call(`/authorize?client_id=${clientId}`, {}, missing);
+      expect(response.status).toBe(503);
+      expect(await response.text()).toContain('ALLOWED_GITHUB_USER_ID');
     }
-    const login = await startLogin(clientId);
-    const locked = await submit(login, { passphrase: PASSPHRASE }, ip);
-    expect(locked.status).toBe(429);
-    expect(await locked.text()).toMatch(/Try again in \d+ minutes?/);
+  });
+});
 
-    // Another IP can still sign in.
-    const other = await startLogin(clientId);
-    expect((await submit(other, { passphrase: PASSPHRASE }, newIp())).status).toBe(302);
+describe('GitHub callback', () => {
+  it('refuses any GitHub account but the allowed one', async () => {
+    const at = await toGitHub(await registerClient());
+    const response = await returnFromGitHub(at, STRANGER_ID);
+    expect(response.status).toBe(403);
+    expect(response.headers.get('Location')).toBeNull();
+    expect(await response.text()).toContain('stranger-login');
   });
 
-  it('is unavailable until OWNER_PASSPHRASE is set', async () => {
-    const clientId = await registerClient();
-    const response = await call(`/authorize?client_id=${clientId}`, {}, { OWNER_PASSPHRASE: '' });
-    expect(response.status).toBe(503);
-    expect(await response.text()).toContain('OWNER_PASSPHRASE');
+  it('refuses a callback from another browser (state bound to the cookie)', async () => {
+    const at = await toGitHub(await registerClient());
+    const response = await returnFromGitHub({ ...at, cookie: '' });
+    expect(response.status).toBe(400);
+    expect(response.headers.get('Location')).toBeNull();
+  });
+
+  it('accepts each state only once', async () => {
+    const at = await toGitHub(await registerClient());
+    expect((await returnFromGitHub(at)).status).toBe(302);
+    expect((await returnFromGitHub(at)).status).toBe(400);
+  });
+
+  it('refuses a made-up state', async () => {
+    const at = await toGitHub(await registerClient());
+    const response = await callback({ code: 'x', state: 'made-up' }, at.cookie);
+    expect(response.status).toBe(400);
+  });
+
+  it('sends the client access_denied when the sign-in is cancelled on GitHub', async () => {
+    const at = await toGitHub(await registerClient());
+    const state = at.githubUrl.searchParams.get('state') ?? '';
+    const response = await callback({ error: 'access_denied', state }, at.cookie);
+    expect(response.status).toBe(302);
+    const location = new URL(response.headers.get('Location') ?? '');
+    expect(location.origin + location.pathname).toBe(REDIRECT_URI);
+    expect(location.searchParams.get('error')).toBe('access_denied');
+    expect(location.searchParams.get('state')).toBe('state-123');
+  });
+
+  it('shows an error page when GitHub rejects the code', async () => {
+    const at = await toGitHub(await registerClient());
+    const state = at.githubUrl.searchParams.get('state') ?? '';
+    const response = await callback({ code: 'not-issued', state }, at.cookie);
+    expect(response.status).toBe(502);
+    expect(await response.text()).toContain('GitHub did not accept the sign-in');
   });
 });
 
@@ -296,8 +447,8 @@ describe('several hostnames', () => {
     // A request on another hostname first (like a preview URL) …
     expect((await fetchWith('https://preview.example.workers.dev/')).status).toBe(200);
     // … must not break the authorization page on this one.
-    const login = await startLogin(await registerClient());
-    const response = await fetchWith(`${ORIGIN}/authorize?${login.query}`);
+    const consent = await startConsent(await registerClient());
+    const response = await fetchWith(`${ORIGIN}/authorize?${consent.query}`);
     await waitOnExecutionContext(ctx);
     expect(response.status).toBe(200);
   });
@@ -330,9 +481,15 @@ describe('tokens and MCP access', () => {
     expect((await listTools('owner:fake:token')).status).toBe(401);
   });
 
-  it('signs everyone out when the passphrase is rotated', async () => {
+  it('stops serving a grant when ALLOWED_GITHUB_USER_ID changes', async () => {
+    const { tokens } = await signIn();
+    const other = { ALLOWED_GITHUB_USER_ID: String(STRANGER_ID) };
+    expect((await listTools(tokens.access_token, other)).status).toBe(401);
+  });
+
+  it('signs everyone out when the GitHub client secret is rotated', async () => {
     const { clientId, tokens } = await signIn();
-    const rotated = { OWNER_PASSPHRASE: 'a brand new passphrase value' };
+    const rotated = { GITHUB_CLIENT_SECRET: 'a brand new client secret' };
 
     expect((await listTools(tokens.access_token, rotated)).status).toBe(401);
 
@@ -343,7 +500,7 @@ describe('tokens and MCP access', () => {
     expect(refresh.status).toBe(400);
     expect(await refresh.json()).toMatchObject({ error: 'invalid_grant' });
 
-    // The grant is revoked, not just rejected: restoring the old passphrase doesn't revive it.
+    // The grant is revoked, not just rejected: restoring the old secret doesn't revive it.
     const again = await token({
       grant_type: 'refresh_token',
       refresh_token: tokens.refresh_token,

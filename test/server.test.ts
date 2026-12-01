@@ -45,7 +45,9 @@ function testEnv(overrides: Partial<Env> = {}): Env {
     GARMIN_API_KEY: TEST_KEY,
     GARMIN_KV: new MemoryStore(() => NOW_MS) as unknown as KVNamespace,
     OAUTH_KV: new MemoryStore(() => NOW_MS) as unknown as KVNamespace,
-    OWNER_PASSPHRASE: 'unused',
+    GITHUB_CLIENT_ID: 'unused',
+    GITHUB_CLIENT_SECRET: 'unused',
+    ALLOWED_GITHUB_USER_ID: '1',
     ...overrides,
   };
 }

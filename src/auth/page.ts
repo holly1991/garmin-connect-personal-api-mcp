@@ -75,10 +75,9 @@ ${
 ${error ? `<p class="box error" role="alert">${escapeHtml(error)}</p>` : ''}
 <form method="post" class="box">
   <input type="hidden" name="handle" value="${escapeHtml(handle)}">
-  <label for="passphrase">Owner passphrase</label>
-  <input type="password" id="passphrase" name="passphrase" autocomplete="current-password" autofocus>
+  <p>Allowing sends you to GitHub. Only the GitHub account that owns this server can sign in.</p>
   <div class="actions">
-    <button name="decision" value="approve">Allow</button>
+    <button name="decision" value="approve" autofocus>Allow and sign in with GitHub</button>
     <button name="decision" value="deny">Deny</button>
   </div>
 </form>`,

@@ -1,4 +1,4 @@
-// Worker entry: OAuth (owner passphrase sign-in) in front of the MCP endpoint at /mcp.
+// Worker entry: OAuth (owner GitHub sign-in) in front of the MCP endpoint at /mcp.
 // See oauth.ts for the routes and auth/ for the sign-in page.
 
 import { providerFor } from './oauth';

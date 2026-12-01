@@ -54,14 +54,20 @@
       "GARMIN_API_KEY": {
         "description": "Garmin Connect Personal API key. Create it in Garmin Connect on the web under **Personal API Key**. It is shown only once and expires (30 days – 1 year)."
       },
-      "OWNER_PASSPHRASE": {
-        "description": "Passphrase you enter once when connecting an MCP client (at least 16 characters; changing it signs out every connected app). Generate a strong one with `openssl rand -base64 32` and keep it in a password manager."
+      "GITHUB_CLIENT_ID": {
+        "description": "Client ID of the GitHub OAuth App used for owner sign-in. Its callback URL is `https://<your-worker>/callback`."
+      },
+      "GITHUB_CLIENT_SECRET": {
+        "description": "Client secret of that GitHub OAuth App. Rotating it signs out every connected app."
+      },
+      "ALLOWED_GITHUB_USER_ID": {
+        "description": "Numeric ID of the only GitHub account allowed to sign in (`gh api user --jq .id`)."
       },
       "OAUTH_KV": {
         "description": "KV namespace for OAuth clients, grants and tokens."
       },
       "GARMIN_KV": {
-        "description": "KV namespace for the cached Garmin access token, failed sign-in counters and small caches."
+        "description": "KV namespace for the cached Garmin access token and small caches."
       }
     }
   },

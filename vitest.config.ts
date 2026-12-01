@@ -21,7 +21,9 @@ export default defineConfig({
             miniflare: {
               bindings: {
                 GARMIN_API_KEY: 'test-api-key-not-real',
-                OWNER_PASSPHRASE: 'correct horse battery staple test',
+                GITHUB_CLIENT_ID: 'test-github-client-id',
+                GITHUB_CLIENT_SECRET: 'test-github-client-secret',
+                ALLOWED_GITHUB_USER_ID: '1001',
               },
             },
           }),

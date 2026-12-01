@@ -5,8 +5,8 @@
 
 import { OAuthError, OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import { createMcpHandler } from 'agents/mcp/server';
-import { handleAuthorize, type GrantProps } from './auth/authorize';
-import { passphraseFingerprint } from './auth/passphrase';
+import { CALLBACK_ROUTE, handleAuthorize, handleCallback, type GrantProps } from './auth/authorize';
+import { githubConfig, grantFingerprint } from './auth/github';
 import { createServer } from './server';
 
 export const MCP_ROUTE = '/mcp';
@@ -21,21 +21,29 @@ export const TOKEN_LIFETIMES = {
   refreshTokenIdleTTL: 30 * DAY_SECONDS,
 } as const;
 
-/** Grants issued under an earlier OWNER_PASSPHRASE stop working once it's rotated. */
+/**
+ * A grant works only for the allowed GitHub account and the current GITHUB_CLIENT_SECRET:
+ * rotating the secret or changing ALLOWED_GITHUB_USER_ID signs out every app.
+ */
 export async function isGrantCurrent(props: unknown, env: Env): Promise<boolean> {
-  const fingerprint = (props as Partial<GrantProps> | null)?.passphraseFingerprint;
-  return fingerprint === (await passphraseFingerprint(env.OWNER_PASSPHRASE));
+  const config = githubConfig(env);
+  if (!config) return false;
+  const grant = props as Partial<GrantProps> | null;
+  return (
+    grant?.githubUserId === config.allowedUserId &&
+    grant.secretFingerprint === (await grantFingerprint(config.clientSecret))
+  );
 }
 
 const mcpApiHandler = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { props } = ctx as ExecutionContext & { props: unknown };
     if (!(await isGrantCurrent(props, env))) {
-      return new Response('The owner passphrase changed. Sign in again.\n', {
+      return new Response('This sign-in is no longer valid. Sign in again.\n', {
         status: 401,
         headers: {
           'WWW-Authenticate':
-            'Bearer error="invalid_token", error_description="The owner passphrase changed"',
+            'Bearer error="invalid_token", error_description="The sign-in is no longer valid"',
         },
       });
     }
@@ -57,6 +65,9 @@ const defaultHandler = {
     const { pathname } = new URL(request.url);
     if (pathname === AUTHORIZE_ROUTE) {
       return handleAuthorize(request, env as Parameters<typeof handleAuthorize>[1]);
+    }
+    if (pathname === CALLBACK_ROUTE) {
+      return handleCallback(request, env as Parameters<typeof handleCallback>[1]);
     }
     if (pathname === '/') {
       return new Response('garmin-connect-personal-api-mcp\n', {
@@ -86,7 +97,7 @@ export function createProvider(origin: string): OAuthProvider<Env> {
       if (!(await isGrantCurrent(props, env))) {
         // invalid_grant also revokes the grant and its tokens.
         throw new OAuthError('invalid_grant', {
-          description: 'The owner passphrase changed. Sign in again.',
+          description: 'This sign-in is no longer valid. Sign in again.',
         });
       }
     },
