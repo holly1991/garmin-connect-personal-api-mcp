@@ -12,6 +12,67 @@ account to use it from anywhere.
 
 > AI agents: to set this up for a user, follow [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
 
+> **This fork** replaces upstream's owner passphrase with **GitHub sign-in for one
+> account** (see [docs/DEPLOY.md](docs/DEPLOY.md#3-set-the-secrets)). Upstream:
+> [hannta/garmin-connect-personal-api-mcp](https://github.com/hannta/garmin-connect-personal-api-mcp).
+
+## Onderhoud (deze fork)
+
+Alle commando's in de map van deze repo (`cd garmin-connect-personal-api-mcp`). Ben je
+uitgelogd bij Cloudflare, doe dan eerst `npx wrangler login`.
+
+### Garmin-key vernieuwen (verloopt na max. 1 jaar)
+
+Merk je het pas als tools melden dat Garmin de key weigert ("may have expired"), dan is
+het ook zo gedaan:
+
+1. Garmin Connect op het web → **Personal API Key** → nieuwe key aanmaken (wordt één keer
+   getoond).
+2. `npx wrangler secret put GARMIN_API_KEY` en plak de key bij de prompt.
+
+Klaar: geen deploy nodig, en de connector in Claude hoeft niet opnieuw te verbinden. De
+token-cache is gekoppeld aan de key, dus de nieuwe key werkt bij de volgende vraag. Zet
+de vervaldatum die Garmin toont in je agenda.
+
+### Opnieuw deployen
+
+Na een codewijziging in deze fork:
+
+```bash
+git pull
+npm ci
+npm run check        # types, lint, tests
+npx wrangler deploy
+```
+
+Secrets, KV-data en verbonden apps blijven bewaard.
+
+### Updates van upstream binnenhalen
+
+```bash
+git fetch upstream
+git merge upstream/main   # conflicten kunnen alleen in src/auth/, src/oauth.ts en de auth-tests zitten
+npm ci && npm run check && npx wrangler deploy
+git push
+```
+
+### Alle apps uitloggen / GitHub-secret roteren
+
+GitHub → Settings → Developer settings → OAuth Apps → de app → **Generate a new client
+secret**, dan `npx wrangler secret put GITHUB_CLIENT_SECRET`, dan het oude secret op
+GitHub verwijderen. Elke app (ook claude.ai) moet daarna opnieuw verbinden.
+
+### Wat de Personal API wel en niet levert
+
+| Wel                                                                                     | Niet (of leeg)                                                         |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| Activiteiten: afstand, tempo, HR + zones, cadans, hoogte, snelste splits, laps, streams | VO2max (endpoint geeft 404, veld in activiteiten leeg)                 |
+| Slaap: score en onderdelen, fases, ademhaling, SpO2, slaapstress                        | Trainingsstatus en Training Readiness (404)                            |
+| Rusthartslag, hartslag per dag, stress, stappen, intensiteitsminuten                    | Records, gear, lactaatdrempel                                          |
+| Body Battery (per dag, geladen/verbruikt, events)                                       | Trainingsbelasting / training effect: alleen als het horloge ze levert |
+| HRV (nacht, baseline, status): alleen met een horloge dat HRV-status meet               | Locatie/GPS (bewust weggelaten door deze server)                       |
+| Gewicht, fitness age, HR-zones, hydratatie, voedingslog, menstruatiecyclus              |                                                                        |
+
 ## Setup
 
 You need a Garmin Connect Personal API key, which you create in Garmin Connect on the web.
@@ -37,7 +98,7 @@ with OAuth. The free plan is enough, apart from one
 
 - **One click:**
 
-  [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/hannta/garmin-connect-personal-api-mcp)
+  [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/holly1991/garmin-connect-personal-api-mcp)
 
 - **Manual:** follow [docs/DEPLOY.md](docs/DEPLOY.md).
 
@@ -92,7 +153,7 @@ Requires Node.js 24+.
 
 ```bash
 npm install
-cp .dev.vars.example .dev.vars   # then add GARMIN_API_KEY and OWNER_PASSPHRASE
+cp .dev.vars.example .dev.vars   # then add GARMIN_API_KEY and the GitHub values
 npm run check                     # typecheck, lint, format check, tests
 npm run today                     # print today's recovery data using your key
 npm run dev                       # MCP server at http://localhost:8787/mcp
@@ -101,7 +162,8 @@ npm run build                     # local server in dist/cli.mjs
 
 To try the local server, connect the
 [MCP Inspector](https://github.com/modelcontextprotocol/inspector) to it and sign in with
-`OWNER_PASSPHRASE`.
+GitHub. Local sign-in needs its own GitHub OAuth App with callback
+`http://localhost:8787/callback`; put its ID and secret in `.dev.vars`.
 
 Architecture and conventions: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 

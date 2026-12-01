@@ -35,26 +35,27 @@ already bound to the Worker.
 
 ## 3. Set the secrets
 
-Generate a passphrase and save it in your password manager first — you type it once per
-app you connect:
+Sign-in goes through GitHub, and only one GitHub account (yours) is let in. First create
+a GitHub OAuth App at <https://github.com/settings/applications/new>:
+
+- **Homepage URL:** `https://<your-worker>`
+- **Redirect URI** (callback URL): `https://<your-worker>/callback`
+- Leave wildcard matching and Device Flow off.
+
+Click **Register application**, then **Generate a new client secret**.
+
+Then set the secrets. Each command prompts for the value without echoing it:
 
 ```bash
-openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 32; echo
+npx wrangler secret put GARMIN_API_KEY          # Garmin Connect → Personal API Key
+npx wrangler secret put GITHUB_CLIENT_ID        # from the OAuth App page
+npx wrangler secret put GITHUB_CLIENT_SECRET    # the client secret you just generated
+npx wrangler secret put ALLOWED_GITHUB_USER_ID  # your numeric ID: gh api user --jq .id
 ```
 
-Then set both secrets. Each command prompts for the value without echoing it:
-
-```bash
-npx wrangler secret put GARMIN_API_KEY
-npx wrangler secret put OWNER_PASSPHRASE
-```
-
-Until both are set, Garmin tools return a setup error and the sign-in page says sign-in
-isn't configured.
-
-Alternatively, deploy and set the secrets in one step with
-`npx wrangler deploy --secrets-file secrets.json`, where `secrets.json` holds
-`{"GARMIN_API_KEY": "…", "OWNER_PASSPHRASE": "…"}`. Delete the file afterwards.
+`ALLOWED_GITHUB_USER_ID` is the numeric ID, not the login: logins can be renamed and
+claimed by someone else. Until all GitHub secrets are set, the sign-in page says sign-in
+isn't configured; until the Garmin key is set, Garmin tools return a setup error.
 
 ## 4. Check it
 
@@ -75,7 +76,8 @@ should be.
    `https://<your-worker>/mcp`. Leave the advanced OAuth settings empty; Claude
    registers itself.
 3. Click **Connect**. The server's sign-in page opens and shows that Claude is asking.
-   Enter your passphrase and click **Allow**.
+   Check that access goes to `claude.ai`, click **Allow and sign in with GitHub**, and
+   approve on GitHub (only the first time).
 
 The connector then works in the Claude mobile apps too. Turn it on in a chat from the
 tools menu and ask, for example, "How did I sleep last night, and how was my run?"
@@ -84,7 +86,7 @@ tools menu and ask, for example, "How did I sleep last night, and how was my run
 
 Add a remote MCP server with the URL `https://<your-worker>/mcp` (Streamable HTTP). The
 client needs OAuth support: it registers itself, opens the server's sign-in page, and
-you enter your passphrase.
+you sign in with GitHub.
 
 ## Known limitations
 
@@ -110,15 +112,18 @@ Secrets, KV data and connected apps survive deploys.
 ## Operating
 
 - **Logs:** `npx wrangler tail` streams requests and errors live. The API key,
-  tokens and passphrase are never logged.
+  tokens and GitHub client secret are never logged. Refused sign-ins log the GitHub user
+  ID that tried.
 - **CPU limit (free plan):** to check whether calls hit the free plan's CPU limit, open
   the Worker in the Cloudflare dashboard → **Metrics** and look for **Exceeded CPU Time
   Limits**, or run `npx wrangler tail --format json` and look for
   `"outcome": "exceededCpu"`. Clients show these failures as a connector error
   (Cloudflare error 1102). If they appear, switch the account to Workers Paid
   ($5/month); no code changes needed.
-- **Sign out every app:** run `npx wrangler secret put OWNER_PASSPHRASE` with a new
-  value. Each app then needs to connect again.
+- **Sign out every app:** on the GitHub OAuth App page, generate a new client secret,
+  run `npx wrangler secret put GITHUB_CLIENT_SECRET` with it, then delete the old secret
+  on GitHub. Grants carry a fingerprint of the secret, so each app needs to connect
+  again.
 - **Rotate the Garmin key:** `npx wrangler secret put GARMIN_API_KEY`. The Garmin token
   cache is keyed by the API key, so the new key takes effect on the next request.
 - **Time zone:** dates follow the Garmin profile's time zone. To override, add

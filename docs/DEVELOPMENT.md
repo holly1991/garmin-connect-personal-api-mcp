@@ -25,7 +25,7 @@ MCP client (Claude, …)
    ▼
 Cloudflare Worker
    ├─ OAuth (@cloudflare/workers-oauth-provider)
-   │     └─ sign-in page: OWNER_PASSPHRASE check, rate limited
+   │     └─ consent page → GitHub sign-in → /callback: only ALLOWED_GITHUB_USER_ID
    ├─ MCP handler (/mcp, Streamable HTTP, stateless: a new McpServer per request)
    │     └─ tools (zod input schemas)
    ├─ Garmin client (typed endpoints, error mapping)
@@ -52,7 +52,7 @@ Garmin Connect Personal API
 | ---------------------- | ----------------------------------------------------------- |
 | `src/index.ts`         | Worker entry                                                |
 | `src/oauth.ts`         | OAuth routes, token lifetimes, grant checks                 |
-| `src/auth/`            | Sign-in page, passphrase check, lockout                     |
+| `src/auth/`            | Consent page, GitHub sign-in and callback                   |
 | `src/local/`           | Local server: CLI, key handling, key page, file store       |
 | `src/server.ts`        | MCP server and tool registration                            |
 | `src/garmin/`          | Token, client, one function per endpoint, response types    |
@@ -110,9 +110,13 @@ Garmin Connect Personal API
   records, which takes a few milliseconds. It never reads position fields. There's no
   setting to turn it off: on the free plan a long activity may still go over the limit,
   which fails only that call and is documented as a known limitation.
-- **Built-in passphrase sign-in.** No third-party identity provider, so a deployment
-  needs nothing beyond Cloudflare and a Garmin key. Changing the passphrase signs out
-  every app.
+- **GitHub sign-in for one account (this fork).** Upstream uses a built-in owner
+  passphrase; this fork replaces it with GitHub, allowing only the numeric user ID in
+  `ALLOWED_GITHUB_USER_ID` (IDs can't be renamed or re-claimed, logins can). It uses the
+  OAuth library's `beginUpstream` / `finishUpstream` helpers, so the GitHub `state` is
+  bound to the browser and works once. The consent page stays: it shows which app is
+  asking and where the tokens go. Grants carry a fingerprint of `GITHUB_CLIENT_SECRET`,
+  so rotating it signs out every app.
 - **Spec-based tools.** Tools for data the developer's account doesn't have (hydration,
   food log, wellness activities, menstrual cycle) follow Garmin's OpenAPI spec. Dates
   accept both the spec's objects and the strings Garmin really sends.

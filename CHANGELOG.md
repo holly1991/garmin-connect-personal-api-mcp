@@ -5,6 +5,13 @@ All notable changes are documented here. The project follows
 
 ## [Unreleased]
 
+### Changed (this fork)
+
+- Sign-in on Cloudflare is GitHub sign-in for one account (`ALLOWED_GITHUB_USER_ID`)
+  instead of the owner passphrase. New secrets: `GITHUB_CLIENT_ID`,
+  `GITHUB_CLIENT_SECRET`, `ALLOWED_GITHUB_USER_ID`; `OWNER_PASSPHRASE` and the login
+  lockout are gone. Rotating `GITHUB_CLIENT_SECRET` signs out every app
+
 ### Fixed
 
 - A cache write that fails (for example at Workers KV's daily write limit) no longer

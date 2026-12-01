@@ -28,7 +28,8 @@ After changing `wrangler.jsonc` or bindings, run `npm run types` to regenerate
 
 ## Rules
 
-- **Secrets:** `GARMIN_API_KEY` and `OWNER_PASSPHRASE` live in `.dev.vars` (git-ignored)
+- **Secrets:** `GARMIN_API_KEY`, `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` and
+  `ALLOWED_GITHUB_USER_ID` live in `.dev.vars` (git-ignored)
   and Worker secrets; the local server's key lives in
   `~/.config/garmin/connect-personal-api-key`. Never print, log, commit or paste them.
 - **No real data in the repo.** Test fixtures in `test/fixtures/` are synthetic. Don't
